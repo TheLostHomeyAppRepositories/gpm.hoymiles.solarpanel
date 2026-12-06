@@ -36,6 +36,51 @@ def _fmt(val, divisor=1, unit="", fallback="—"):
     return f"{val / divisor:.1f} {unit}".strip() if unit else f"{val / divisor}"
 
 
+async def hybrid_probe(dtu, label: str) -> bool:
+    """Hybrid (HYT / HYS / HAT / HAS) commands — read-only. These inverters can
+    ignore app_info, so this runs even when the standard DTU request fails."""
+    print(f"\n{label} Hybrid/gateway probe... ", end="", flush=True)
+    try:
+        gw = await asyncio.wait_for(dtu.async_get_gateway_info(), timeout=10)
+    except Exception as e:
+        print(f"n/a ({type(e).__name__})")
+        return False
+    if not gw:
+        print("no answer (not hybrid)")
+        return False
+    print("FOUND ✓")
+    print(f"   Gateway SN   : {gw.serial_number}")
+    print(f"   ⚠️  Hybrid system detected")
+
+    print(f"   Inverter registry... ", end="", flush=True)
+    try:
+        reg = await asyncio.wait_for(
+            dtu.async_get_energy_storage_registry(dtu_serial_number=gw.serial_number), timeout=10)
+    except Exception as e:
+        print(f"FAILED ({type(e).__name__}: {e})")
+        return True
+    inverters = list(reg.inverters or []) if reg else []
+    if not inverters:
+        print("NO DATA")
+        return True
+    print(f"OK ✓ ({len(inverters)} inverter(s))")
+    for inv in inverters:
+        print(f"     Inverter SN : {inv.serial_number}")
+        try:
+            es = await asyncio.wait_for(dtu.async_get_energy_storage_data(
+                dtu_serial_number=gw.serial_number,
+                inverter_serial_number=inv.serial_number), timeout=10)
+        except Exception as e:
+            print(f"       Live data : FAILED ({type(e).__name__}: {e})")
+            continue
+        if not es:
+            print("       Live data : NO DATA")
+            continue
+        text = " ".join(str(es).split())
+        print(f"       Live data : OK ✓  {text[:600]}{' …' if len(text) > 600 else ''}")
+    return True
+
+
 async def test_dtu(ip: str) -> None:
     print(f"\n{'='*52}")
     print(f"  Hoymiles DTU Diagnostic")
@@ -121,6 +166,7 @@ async def test_dtu(ip: str) -> None:
             print("\n❌ DTU does not respond to any connection attempt.")
         except Exception as e:
             print(f"FAILED ({type(e).__name__}: {e})")
+        await hybrid_probe(DTU(ip, timeout=10), "[4]")
         print(f"\n{'='*52}")
         print("  Please copy this output and send to the developer.")
         print(f"{'='*52}\n")
@@ -190,17 +236,7 @@ async def test_dtu(ip: str) -> None:
             print(f"     Temperature: {_fmt(tgs.temperature, 10, '°C')}")
 
     # ── 6. hybrid probe ────────────────────────────────────
-    print(f"\n[5] Hybrid/gateway probe... ", end="", flush=True)
-    try:
-        gw = await asyncio.wait_for(dtu.async_get_gateway_info(), timeout=8)
-        if gw:
-            print("FOUND ✓")
-            print(f"   Gateway SN   : {gw.serial_number}")
-            print(f"   ⚠️  Hybrid system detected")
-        else:
-            print("not hybrid")
-    except Exception as e:
-        print(f"n/a ({type(e).__name__})")
+    await hybrid_probe(dtu, "[5]")
 
     # ── summary ────────────────────────────────────────────
     print(f"\n{'='*52}")
