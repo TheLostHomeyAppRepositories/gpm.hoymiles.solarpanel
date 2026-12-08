@@ -92,6 +92,12 @@ _CAPABILITY_TITLES: dict[str, dict[str, str]] = {
         "sv": "Panel {i} Effekt", "no": "Panel {i} Effekt",
         "es": "Panel {i} Potencia", "da": "Panel {i} Effekt", "pl": "Panel {i} Moc",
     },
+    "Panel Daily Energy": {
+        "en": "Panel {i} Daily Energy", "nl": "Paneel {i} Dagelijkse Energie", "de": "Panel {i} Tagesenergie",
+        "fr": "Panneau {i} Énergie Journalière", "it": "Pannello {i} Energia Giornaliera",
+        "sv": "Panel {i} Daglig Energi", "no": "Panel {i} Daglig Energi",
+        "es": "Panel {i} Energía Diaria", "da": "Panel {i} Daglig Energi", "pl": "Panel {i} Dzienna Energia",
+    },
     "Panel Voltage": {
         "en": "Panel {i} Voltage", "nl": "Paneel {i} Spanning", "de": "Panel {i} Spannung",
         "fr": "Panneau {i} Tension", "it": "Pannello {i} Tensione",

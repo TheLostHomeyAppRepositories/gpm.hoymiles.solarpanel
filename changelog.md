@@ -1,3 +1,7 @@
+v1.1.36
+
+New device setting "Show per-panel daily energy" (off by default): adds a Panel {n} Daily Energy (kWh) tile per panel, reset at midnight like Daily Energy. Its Insights history shows each panel's yield per day, so panels can be compared like in the S-Miles report. A panel held for a bad reading keeps its last value, and the tiles stay at 0 after midnight until production starts.
+
 v1.1.35
 
 A panel that reports empty values in a poll keeps its last Lifetime and Daily for that poll, and a whole empty row (no serial number) keeps the identity its position had before — so Daily Energy and the panel tiles stop jumping on DTUs with many panels.

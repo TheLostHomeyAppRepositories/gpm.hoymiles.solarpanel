@@ -148,6 +148,7 @@ class HoymilesDevice(Device):
         self._start_polling(poll_now=False)  # on_init just polled
         await self._sync_detail_caps("showPvDetail", self._pv_detail_caps())
         await self._sync_detail_caps("showAcDetail", self._ac_detail_caps())
+        await self._sync_detail_caps("showPvEnergy", self._pv_energy_caps(), default=False)
         await self._sync_power_ratio_cap()
 
     async def on_settings(self, old_settings, new_settings, changed_keys) -> None:
@@ -164,6 +165,8 @@ class HoymilesDevice(Device):
             await self._sync_detail_caps("showPvDetail", self._pv_detail_caps(), new_settings.get("showPvDetail"))
         if "showAcDetail" in changed_keys:
             await self._sync_detail_caps("showAcDetail", self._ac_detail_caps(), new_settings.get("showAcDetail"))
+        if "showPvEnergy" in changed_keys:
+            await self._sync_detail_caps("showPvEnergy", self._pv_energy_caps(), new_settings.get("showPvEnergy"), default=False)
         if "nominal_power" in changed_keys:
             await self._sync_power_ratio_cap(new_settings.get("nominal_power"))
         if "debugLog" in changed_keys:
@@ -181,6 +184,14 @@ class HoymilesDevice(Device):
             caps[f"measure_current.pv{i}"] = ("Panel Current", {"i": i})
         return caps
 
+    def _pv_energy_caps(self, panel_count: int | None = None) -> dict[str, tuple[str, dict]]:
+        """{capability_id: (title_key, title_kwargs)} for per-panel Daily Energy (opt-in)."""
+        if panel_count is None:
+            panel_count = int(self.get_setting("panel_count") or 0)
+        if bool(self.get_setting("is_hybrid")):
+            return {}
+        return {f"meter_power.pv{i}_today": ("Panel Daily Energy", {"i": i}) for i in range(1, panel_count + 1)}
+
     def _ac_detail_caps(self) -> dict[str, tuple[str, dict]]:
         """{capability_id: (title_key, title_kwargs)} for the AC connection Voltage/Current."""
         if bool(self.get_setting("three_phase")):
@@ -196,7 +207,9 @@ class HoymilesDevice(Device):
             "measure_current": ("AC Current", {}),
         }
 
-    async def _sync_detail_caps(self, setting_id: str, cap_titles: dict[str, tuple[str, dict]], value=None) -> None:
+    async def _sync_detail_caps(
+        self, setting_id: str, cap_titles: dict[str, tuple[str, dict]], value=None, default: bool = True,
+    ) -> None:
         """Add/remove a group of optional detail capabilities to match a device
         setting — no re-pairing needed.
 
@@ -212,8 +225,9 @@ class HoymilesDevice(Device):
         # it — get_setting() returns None. Treat that as "show" (matches the
         # driver.compose.json default of true), not "hide": these capabilities
         # must never disappear from an existing device unless the user
-        # explicitly unchecks the setting themselves.
-        show = True if raw is None else bool(raw)
+        # explicitly unchecks the setting themselves. Opt-in groups
+        # (showPvEnergy) pass default=False instead.
+        show = default if raw is None else bool(raw)
         for cap, (title_key, title_kwargs) in cap_titles.items():
             try:
                 if show and not self.has_capability(cap):
@@ -358,6 +372,10 @@ class HoymilesDevice(Device):
             hidden |= {c for c in caps if c.startswith(("measure_voltage.pv", "measure_current.pv"))}
         if _get("showAcDetail") is False:
             hidden |= {c for c in caps if c in ("measure_voltage", "measure_current") or ".phase_" in c}
+        if _get("showPvEnergy") and not is_hybrid:
+            energy = self._pv_energy_caps(panel_count)
+            caps = caps + list(energy)
+            opts = opts | {c: {"title": capability_title(k, **kw)} for c, (k, kw) in energy.items()}
 
         added: list[str] = []
         for cap in caps:
@@ -679,6 +697,9 @@ class HoymilesDevice(Device):
         # total at dawn, when its Lifetime is still held.
         for entry in (self._panel_held or {}).values():
             entry[1] = 0.0
+        for cap in self._pv_energy_caps():
+            if self.has_capability(cap):
+                await self._set(cap, 0)
         await self._set_daily_stale(True)
         if self.has_capability("meter_power.today"):
             await self._set("meter_power.today", 0)
@@ -1161,6 +1182,11 @@ class HoymilesDevice(Device):
             for idx, pv in enumerate((data.pv_data or []), start=1):
                 if idx > panel_count:
                     break
+                # Held and dead panels too: pv_dailies already carries their
+                # last good Daily. While the day is stale it is yesterday's.
+                if self.has_capability(f"meter_power.pv{idx}_today"):
+                    daily_kwh = 0.0 if self._daily_stale else pv_dailies[idx - 1] / 1000
+                    await self._set(f"meter_power.pv{idx}_today", round(daily_kwh, 3))
                 if idx in held and idx not in dead:
                     # Bad reading for this panel: keep its last tiles. A panel
                     # that has been all zeros for _PANEL_RESET_POLLS is dead, not

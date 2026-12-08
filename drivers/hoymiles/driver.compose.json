@@ -189,6 +189,13 @@
       "value": true
     },
     {
+      "id": "showPvEnergy",
+      "type": "checkbox",
+      "label": { "en": "Show per-panel daily energy" },
+      "hint": { "en": "Adds a Panel {n} Daily Energy (kWh) tile per panel, reset at midnight like Daily Energy. Its Insights history shows each panel's yield per day, to compare panels. Takes effect immediately, no re-pairing needed." },
+      "value": false
+    },
+    {
       "id": "showAcDetail",
       "type": "checkbox",
       "label": { "en": "Show AC connection voltage/current detail" },

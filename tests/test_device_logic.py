@@ -808,3 +808,39 @@ src = types.SimpleNamespace(frequency=6000, temperature=300)
 asyncio.run(wc._apply_shared_electrical_caps(src, 5))
 assert wc.vals["alarm_generic"] is False and wc.vals["fault_description"] == "5 warnings today", wc.vals
 print("warning count checks OK")
+
+
+# 1.1.36: per-panel Daily Energy (opt-in showPvEnergy).
+ee = poll_dev()
+ee.caps |= {f"meter_power.pv{i}_today" for i in (1, 2, 3)}
+ee._dtu = PollDTU(poll_data(pvs((1_250_000, 800, 300), (1_300_000, 900, 310), (1_200_000, 700, 290)), 90, 2400))
+asyncio.run(ee._poll_standard())
+assert (ee.vals["meter_power.pv1_today"], ee.vals["meter_power.pv2_today"]) == (0.8, 0.9), ee.vals
+ee._dtu = PollDTU(poll_data(pvs((1_250_000, 810, 300), (0, 0, 0), (1_200_000, 710, 290)), 60, 1520))
+asyncio.run(ee._poll_standard())
+assert ee.vals["meter_power.pv2_today"] == 0.9 and ee.vals["meter_power.pv1_today"] == 0.81, ee.vals  # held
+ee._daily_stale = True     # after midnight, before production: yesterday's per-panel value not shown
+ee._dtu = PollDTU(poll_data(pvs((1_250_000, 810, 0), (1_300_000, 900, 0), (1_200_000, 710, 0)), 0, 2420))
+asyncio.run(ee._poll_standard())
+assert ee.vals["meter_power.pv1_today"] == 0.0, ee.vals
+# Midnight reset zeroes the tiles.
+me = MR({"panel_count": 2}, {"dailyLocalDate": "2026-11-22", "dailyStale": False})
+me.caps |= {"meter_power.pv1_today", "meter_power.pv2_today"}
+me._local_date = _on("2026-11-23")
+asyncio.run(me._maybe_reset_daily())
+assert me.vals["meter_power.pv1_today"] == 0 and me.vals["meter_power.pv2_today"] == 0, me.vals
+# Opt-in: a device without the setting stored gets no tiles; checking it adds them with titles.
+oe = R({"panel_count": 2}, drv._build_capabilities(2, False, False))
+asyncio.run(oe._sync_detail_caps("showPvEnergy", oe._pv_energy_caps(), default=False))
+assert not any("_today" in c and ".pv" in c for c in oe.caps), oe.caps
+asyncio.run(oe._sync_detail_caps("showPvEnergy", oe._pv_energy_caps(), True, default=False))
+assert oe.opts["meter_power.pv2_today"]["title"]["en"] == "Panel 2 Daily Energy", oe.opts
+# Restore (and Panel Count raised) adds them only when the setting is on.
+re_ = R({"panel_count": 3, "showPvEnergy": True}, drv._build_capabilities(2, False, False))
+added = asyncio.run(re_.restore_capabilities())
+assert {"meter_power.pv1_today", "meter_power.pv3_today"} <= set(added), added
+assert re_.opts["meter_power.pv3_today"]["title"]["en"] == "Panel 3 Daily Energy"
+re_ = R({"panel_count": 2}, drv._build_capabilities(2, False, False))
+assert not any("_today" in c and ".pv" in c for c in asyncio.run(re_.restore_capabilities()))
+print("panel daily energy checks OK")
+
