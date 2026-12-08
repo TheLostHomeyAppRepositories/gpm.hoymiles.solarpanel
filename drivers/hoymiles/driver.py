@@ -269,19 +269,19 @@ class HoymilesDriver(Driver):
             """Query a single DTU — same detection logic as the HA integration."""
             dtu = DTU(ip, timeout=10)
 
-            # 1. app_info — always available (DTU on even at night)
+            # 1. app_info — always available on a DTU (on even at night). Hybrid
+            # inverters (HYT/HYS) can ignore it and only answer their own
+            # gateway commands, so go on without it, as the HA integration does.
             try:
                 app_info = await asyncio.wait_for(dtu.async_app_information_data(), timeout=10)
             except Exception:
-                return None
-            if not app_info:
-                return None
+                app_info = None
 
-            dtu_sn       = str(app_info.dtu_serial_number or "") or manual_sn
+            dtu_sn       = (str(app_info.dtu_serial_number or "") if app_info else "") or manual_sn
             is_encrypted = False
             enc_rand     = ""
 
-            if app_info.dtu_info:
+            if app_info and app_info.dtu_info:
                 di = app_info.dtu_info
                 if di.dfs and _is_encrypted(di.dfs):
                     is_encrypted = True
@@ -295,7 +295,7 @@ class HoymilesDriver(Driver):
 
             # 2. real_data — detect three_phase and panel count
             # Use app_info.pv_number as baseline (available even when inverter sleeps)
-            app_info_panels = int(app_info.pv_number or 0)
+            app_info_panels = int(app_info.pv_number or 0) if app_info else 0
             panel_count     = app_info_panels or 2
             three_phase     = False
             is_hybrid       = False
@@ -348,6 +348,10 @@ class HoymilesDriver(Driver):
                             return None
                 except Exception:
                     pass
+
+            if not app_info and not real_data and not is_hybrid:
+                self.log(f"DTU {ip} — no answer to app_info, real data or gateway info")
+                return None
 
             self.log(
                 f"DTU {ip} — SN:{dtu_sn} panels:{panel_count} 3ph:{three_phase} "
@@ -468,12 +472,27 @@ class HoymilesDriver(Driver):
 
             self.log(f"Repair: querying DTU at {ip}")
             dtu = DTU(ip, timeout=10)
+            app_error = None
             try:
                 app_info = await asyncio.wait_for(dtu.async_app_information_data(), timeout=10)
             except Exception as e:
-                raise Exception(f"Cannot reach DTU at {ip}: {e}")
+                app_info, app_error = None, e
             if not app_info:
-                raise Exception(f"DTU at {ip} did not respond with app info.")
+                # Hybrid inverters can ignore app_info; their dtu_sn is the
+                # gateway serial (no encryption on that path).
+                gw = None
+                if device.get_setting("is_hybrid"):
+                    try:
+                        gw = await asyncio.wait_for(dtu.async_get_gateway_info(), timeout=10)
+                    except Exception:
+                        gw = None
+                if not gw:
+                    if app_error is not None:
+                        raise Exception(f"Cannot reach DTU at {ip}: {app_error}")
+                    raise Exception(f"DTU at {ip} did not respond with app info.")
+                dtu_sn = str(gw.serial_number or "") or _current_dtu_sn()
+                self.log(f"Repair detection (gateway): dtu_sn:{dtu_sn}")
+                return {"dtu_sn": dtu_sn, "is_encrypted": False, "enc_rand": ""}
 
             dtu_sn = str(app_info.dtu_serial_number or "") or _current_dtu_sn()
             is_encrypted = False

@@ -881,3 +881,55 @@ mt._dtu.obj.sgs_data = [sgs(0, 0), sgs(2300, 215), sgs(2310, 248)]
 asyncio.run(mt._poll_standard())
 assert mt.vals["measure_temperature"] == 24.8 and mt.vals["measure_voltage"] == 230, mt.vals
 print("multi-inverter temperature checks OK")
+
+
+# 1.1.36: a hybrid (HYT-10.0HV, forum #14) that ignores app_info pairs through the
+# gateway commands, as in the HA integration. Nothing answering still fails.
+class HytDTU:
+    gateway = True
+
+    def __init__(self, ip, **kw):
+        pass
+
+    async def async_app_information_data(self):
+        raise asyncio.TimeoutError
+
+    async def async_get_real_data_new(self):
+        return None
+
+    async def async_get_gateway_info(self):
+        return types.SimpleNamespace(serial_number=70000000000001) if self.gateway else None
+
+    async def async_get_energy_storage_registry(self, dtu_serial_number):
+        assert dtu_serial_number == 70000000000001
+        return types.SimpleNamespace(inverters=[types.SimpleNamespace(serial_number=30000000000002)])
+
+
+_real_dtu, drv.DTU = drv.DTU, HytDTU
+try:
+    ps = Session()
+    asyncio.run(Drv().on_pair(ps))
+    assert asyncio.run(ps.handlers["login"]({"username": "192.168.10.40", "password": ""}))
+    listed = asyncio.run(ps.handlers["list_devices"]())
+    st = listed[0]["settings"]
+    assert st["is_hybrid"] and st["dtu_sn"] == "70000000000001", st
+    assert json.loads(st["inverter_sns"]) == ["30000000000002"], st
+    HytDTU.gateway = False
+    drv_ = Drv()
+    drv_.homey = types.SimpleNamespace(translate=lambda key, **kw: key)
+    ps = Session()
+    asyncio.run(drv_.on_pair(ps))
+    try:
+        asyncio.run(ps.handlers["login"]({"username": "192.168.10.40", "password": ""}))
+        raise AssertionError("pairing must fail when nothing answers")
+    except Exception as e:
+        assert "cannot_reach" in str(e), e
+    # Repair of a hybrid: dtu_sn from the gateway.
+    HytDTU.gateway = True
+    rs = Session()
+    asyncio.run(Drv().on_repair(rs, RepairDev({"ip": "192.168.10.40", "is_hybrid": True}, [])))
+    det = asyncio.run(rs.handlers["run_detection"]({}))
+    assert det == {"dtu_sn": "70000000000001", "is_encrypted": False, "enc_rand": ""}, det
+finally:
+    drv.DTU = _real_dtu
+print("hybrid pairing without app_info checks OK")
