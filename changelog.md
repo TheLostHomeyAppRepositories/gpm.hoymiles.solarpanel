@@ -1,5 +1,7 @@
 v1.1.36
 
+Fixed Lifetime Energy dropping and coming back on DTUs with many panels, which Homey Energy counted as extra solar production (up to hundreds of kWh): some DTUs send a frozen, lower panel total for hours around dusk, and 1.1.33 accepted it after 10 minutes as if a microinverter had been replaced. A lower total is now only accepted once it grows again, as a replaced microinverter's does.
+With several inverters on one DTU, Inverter Temperature now shows the hottest inverter that reported instead of jumping between inverters (or to 0 on an incomplete poll), and AC voltage and frequency come from an inverter that reported.
 New device setting "Show per-panel daily energy" (off by default): adds a Panel {n} Daily Energy (kWh) tile per panel, reset at midnight like Daily Energy. Its Insights history shows each panel's yield per day, so panels can be compared like in the S-Miles report. A panel held for a bad reading keeps its last value, and the tiles stay at 0 after midnight until production starts.
 
 v1.1.35

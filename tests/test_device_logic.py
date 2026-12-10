@@ -805,7 +805,7 @@ assert describe_warning_count(5, "xx") == "5 warnings today"
 wc = R({}, ["alarm_generic", "fault_description"])
 wc.homey = types.SimpleNamespace(i18n=types.SimpleNamespace(get_language=lambda: "en"))
 src = types.SimpleNamespace(frequency=6000, temperature=300)
-asyncio.run(wc._apply_shared_electrical_caps(src, 5))
+asyncio.run(wc._apply_shared_electrical_caps(src, 5, []))
 assert wc.vals["alarm_generic"] is False and wc.vals["fault_description"] == "5 warnings today", wc.vals
 print("warning count checks OK")
 
@@ -844,3 +844,40 @@ re_ = R({"panel_count": 2}, drv._build_capabilities(2, False, False))
 assert not any("_today" in c and ".pv" in c for c in asyncio.run(re_.restore_capabilities()))
 print("panel daily energy checks OK")
 
+
+
+# 12-09 NL report: a DTU-Pro sent stale lower panel totals (~16 % low, frozen)
+# for hours at dusk; accepting them dropped Lifetime by 257 kWh and its return
+# was phantom production. A lower total that never grows is never accepted, and
+# zero polls don't count towards acceptance.
+sl = R({}, [])
+sl.logs = []
+sl.log = sl.logs.append
+good = ((1_613_759, 800, 30), (1_311_163, 700, 30))
+sl._hold_panels(pvs(*good))
+for _ in range(dev._PANEL_RESET_POLLS * 3):
+    tot, day, held, dead = sl._hold_panels(pvs((1_355_765, 0, 5), (1_311_170, 705, 30)))
+assert held == {1} and tot[0] == 1_613_759, (held, tot)
+assert not any("new baseline" in line for line in sl.logs), sl.logs
+for _ in range(dev._PANEL_RESET_POLLS - 1):           # zeros, then one stale lower value
+    sl._hold_panels(pvs((0, 0, 0), (1_311_170, 705, 30)))
+tot, day, held, dead = sl._hold_panels(pvs((1_324_819, 0, 0), (1_311_170, 705, 30)))
+assert tot[0] == 1_613_759, tot
+print("stale lower panel total checks OK")
+
+
+# Same report: with several inverters the temperature tile shows the hottest one
+# that reported, not whichever came first (and not 0 from an empty row); voltage
+# and frequency come from the first inverter that reported.
+mt = poll_dev(2)
+
+
+def sgs(v, t):
+    return types.SimpleNamespace(voltage=v, current=100, frequency=5000, temperature=t, warning_number=0)
+
+
+mt._dtu = PollDTU(poll_data(pvs((1_250_000, 80, 300), (1_300_000, 90, 310)), 61, 0))
+mt._dtu.obj.sgs_data = [sgs(0, 0), sgs(2300, 215), sgs(2310, 248)]
+asyncio.run(mt._poll_standard())
+assert mt.vals["measure_temperature"] == 24.8 and mt.vals["measure_voltage"] == 230, mt.vals
+print("multi-inverter temperature checks OK")

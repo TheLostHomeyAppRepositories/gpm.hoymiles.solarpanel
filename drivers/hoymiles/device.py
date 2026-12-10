@@ -97,6 +97,7 @@ class HoymilesDevice(Device):
     _first_error_reason: str | None = None  # captured at the start of the current outage
     _last_pv_count: int = 0           # panels in the last good poll — used by restore_capabilities
     _panel_held: dict | None = None   # (serial, port) -> [lifetime Wh, daily Wh, lower polls in a row]
+    _panel_lower_seen: dict | None = None  # (serial, port) -> [first lower non-zero Lifetime, polls seen]
     _panel_held_logged_at: float = float("-inf")
     _panel_key_index: dict | None = None  # row position -> (serial, port) last seen there
     _panel_rows_max: int = 0          # most rows one poll has listed (fill in missing panels only below it)
@@ -771,8 +772,8 @@ class HoymilesDevice(Device):
         Lifetime 1-5 MWh low on most morning polls, Daily Energy jumping). A
         panel's Lifetime never goes down, so a lower one marks that panel's whole
         reading as bad: use its last good values instead. A lower *non-zero*
-        Lifetime on _PANEL_RESET_POLLS polls in a row (replaced microinverter) is
-        accepted as its new baseline. All zeros never become the new Lifetime (a
+        Lifetime seen on _PANEL_RESET_POLLS polls that has grown since it first
+        appeared (replaced microinverter) is accepted as its new baseline. All zeros never become the new Lifetime (a
         dead microinverter must not reset it to 0), but after _PANEL_RESET_POLLS of
         them the panel is "dead": its tiles show 0 W instead of a frozen last
         value, and the idle check can alert on it.
@@ -783,6 +784,8 @@ class HoymilesDevice(Device):
         must not freeze behind that."""
         if self._panel_held is None:
             self._panel_held = {}
+        if self._panel_lower_seen is None:
+            self._panel_lower_seen = {}
         if self._panel_key_index is None:
             self._panel_key_index = {}
         totals, dailies, held, dead = [], [], set(), set()
@@ -801,13 +804,29 @@ class HoymilesDevice(Device):
             raw_total = float(pv.energy_total or 0)
             total, daily = raw_total, float(pv.energy_daily or 0)
             last = self._panel_held.get(key)
+            # A lower Lifetime becomes the new baseline only once it has been
+            # seen on _PANEL_RESET_POLLS non-zero polls AND has grown since: a
+            # replaced microinverter's counter counts up, while the stale lower
+            # totals some DTU-Pros send at dusk stay frozen (NL report 12-09:
+            # 16 panels ~16 % low for hours — accepting them dropped Lifetime by
+            # 257 kWh, and its return was counted as phantom production).
+            # Zero polls no longer count towards it either.
+            seen = self._panel_lower_seen.get(key)
             if last is None or total >= last[0] - 10:
                 self._panel_held[key] = [total, daily, 0]
-            elif total > 0 and last[2] + 1 >= _PANEL_RESET_POLLS:
-                self.log(f"Panel {idx}: Lifetime {last[0]:.0f}Wh -> {total:.0f}Wh on "
-                         f"{last[2] + 1} polls in a row — accepting as its new baseline")
+                self._panel_lower_seen.pop(key, None)
+            elif (total > 0 and seen and seen[1] + 1 >= _PANEL_RESET_POLLS
+                  and total > seen[0]):
+                self.log(f"Panel {idx}: Lifetime {last[0]:.0f}Wh -> {total:.0f}Wh, growing "
+                         f"on {seen[1] + 1} polls — accepting as its new baseline")
                 self._panel_held[key] = [total, daily, 0]
+                self._panel_lower_seen.pop(key, None)
             else:
+                if total > 0:
+                    if seen is None or total < seen[0]:
+                        self._panel_lower_seen[key] = [total, 1]
+                    else:
+                        seen[1] += 1
                 last[2] += 1
                 total, daily = last[0], last[1]
                 held.add(idx)
@@ -1227,26 +1246,36 @@ class HoymilesDevice(Device):
             return (data.sgs_data[0].warning_number or 0)
         return 0
 
-    async def _apply_shared_electrical_caps(self, source, warn_raw: int) -> None:
+    async def _apply_shared_electrical_caps(self, source, warn_raw: int, temps: list[float]) -> None:
         """Frequency, temperature, alarm/fault — identical fields on sgs/tgs,
-        just factored out so single- and three-phase don't repeat them."""
+        just factored out so single- and three-phase don't repeat them.
+
+        temps: the temperature of every inverter that reported this poll. With
+        several inverters on one DTU (NL report: 4x HM-1500) the first row alone
+        jumped between inverters and to 0 on incomplete polls; the hottest one
+        is stable and is the one worth watching."""
         await self._set("measure_frequency",   (source.frequency or 0) / 100)
-        await self._set("measure_temperature", self._decode_temp(source.temperature or 0))
+        await self._set("measure_temperature",
+                        max(temps) if temps else self._decode_temp(source.temperature or 0))
         # warning_number counts today's warnings; it is not a fault code, so it
         # never raises the alarm — the tile just shows the count.
         await self._set("alarm_generic",       False)
         await self._set("fault_description",   _describe_warnings(warn_raw, self._lang()))
 
     async def _poll_single_phase(self, data) -> None:
-        sgs = (data.sgs_data or [None])[0]
+        # First inverter that reported: an empty row would show 0 V / 0 Hz.
+        sgs = next((r for r in data.sgs_data or [] if (r.voltage or 0) > 0), None) \
+            or (data.sgs_data or [None])[0]
         if not sgs:
             return
         await self._set("measure_voltage", (sgs.voltage or 0) / 10)
         await self._set("measure_current", (sgs.current or 0) / 100)
-        await self._apply_shared_electrical_caps(sgs, sgs.warning_number or 0)
+        temps = [self._decode_temp(r.temperature or 0) for r in data.sgs_data if (r.voltage or 0) > 0]
+        await self._apply_shared_electrical_caps(sgs, sgs.warning_number or 0, temps)
 
     async def _poll_three_phase(self, data) -> None:
-        tgs = (data.tgs_data or [None])[0]
+        tgs = next((r for r in data.tgs_data or [] if (r.voltage_phase_A or 0) > 0), None) \
+            or (data.tgs_data or [None])[0]
         if not tgs:
             return
         await self._set("measure_voltage.phase_a", (tgs.voltage_phase_A or 0) / 10)
@@ -1255,7 +1284,9 @@ class HoymilesDevice(Device):
         await self._set("measure_current.phase_a", (tgs.current_phase_A or 0) / 100)
         await self._set("measure_current.phase_b", (tgs.current_phase_B or 0) / 100)
         await self._set("measure_current.phase_c", (tgs.current_phase_C or 0) / 100)
-        await self._apply_shared_electrical_caps(tgs, tgs.warning_number or 0)
+        temps = [self._decode_temp(r.temperature or 0) for r in data.tgs_data
+                 if (r.voltage_phase_A or 0) > 0]
+        await self._apply_shared_electrical_caps(tgs, tgs.warning_number or 0, temps)
 
     # ── Hybrid polling (energy storage) ──────────────────────────────────────
 
