@@ -55,7 +55,7 @@ load("app.lib.local_time", "lib/local_time.py")
 load("app.app", "app.py")
 drv = load("app.drivers.hoymiles.driver", "drivers/hoymiles/driver.py")
 dev = load("app.drivers.hoymiles.device", "drivers/hoymiles/device.py")
-from hoymiles_wifi.protobuf import ESData_pb2  # noqa: E402 (after sys.path setup)
+from hoymiles_wifi.protobuf import ESData_pb2, ESRegPB_pb2, GWInfo_pb2  # noqa: E402 (after sys.path setup)
 
 
 def es(powers, energies, soc):
@@ -100,6 +100,18 @@ class D(dev.HoymilesDevice):
     async def set_unavailable(self, msg):
         self.vals["unavailable"] = msg
 
+    def has_capability(self, c):
+        return True
+
+    def get_capability_value(self, c):
+        return self.vals.get(c)
+
+    def get_store(self):
+        return {}
+
+    async def set_store_value(self, k, v):
+        pass
+
     def log(self, *a):
         pass
 
@@ -119,14 +131,12 @@ assert abs(d.vals["meter_power"] - 20.0) < 1e-9, d.vals  # 200 * 0.1 kWh
 assert d.vals["measure_battery"] == 70, d.vals  # (90+90+30)/3
 assert d.vals["alarm_generic"] is False
 
-# One inverter down: power still shown, lifetime NOT written (would understate total).
-d.vals.clear()
+# One inverter down: power still shown, its energy stays in the totals.
 d._dtu = FakeDTU({1: es([100], [101], 50), 2: OSError("down"), 3: es([0], [20], 50)})
 asyncio.run(d._poll_hybrid())
-assert d.vals["measure_power"] == 100 and "meter_power" not in d.vals, d.vals
+assert d.vals["measure_power"] == 100 and d.vals["meter_power"] == 20.0, d.vals
 
-# Build list: hybrid has no daily tile.
-assert "meter_power.today" not in drv._build_capabilities(2, False, True)
+assert "meter_power.today" in drv._build_capabilities(2, False, True)
 print("hybrid checks OK")
 
 
@@ -883,7 +893,7 @@ assert mt.vals["measure_temperature"] == 24.8 and mt.vals["measure_voltage"] == 
 print("multi-inverter temperature checks OK")
 
 
-# 1.1.36: a hybrid (HYT-10.0HV, forum #14) that ignores app_info pairs through the
+# 1.1.37: a hybrid (HYT-10.0HV, forum #14) that ignores app_info pairs through the
 # gateway commands, as in the HA integration. Nothing answering still fails.
 class HytDTU:
     gateway = True
@@ -898,11 +908,11 @@ class HytDTU:
         return None
 
     async def async_get_gateway_info(self):
-        return types.SimpleNamespace(serial_number=70000000000001) if self.gateway else None
+        return GWInfo_pb2.GWInfoReqDTO(serial_number=70000000000001, mgwinfo=[{"dfs": 655642}]) if self.gateway else None
 
     async def async_get_energy_storage_registry(self, dtu_serial_number):
         assert dtu_serial_number == 70000000000001
-        return types.SimpleNamespace(inverters=[types.SimpleNamespace(serial_number=30000000000002)])
+        return ESRegPB_pb2.ESRegReqDTO(inverters=[{"serial_number": 30000000000002, "pv_num": 3}])
 
 
 _real_dtu, drv.DTU = drv.DTU, HytDTU
@@ -913,7 +923,7 @@ try:
     listed = asyncio.run(ps.handlers["list_devices"]())
     st = listed[0]["settings"]
     assert st["is_hybrid"] and st["dtu_sn"] == "70000000000001", st
-    assert json.loads(st["inverter_sns"]) == ["30000000000002"], st
+    assert json.loads(st["inverter_sns"]) == ["30000000000002"] and st["panel_count"] == 3, st
     HytDTU.gateway = False
     drv_ = Drv()
     drv_.homey = types.SimpleNamespace(translate=lambda key, **kw: key)
@@ -933,3 +943,56 @@ try:
 finally:
     drv.DTU = _real_dtu
 print("hybrid pairing without app_info checks OK")
+
+
+# 1.1.37: the hybrid's PV counter restarts every day, so Lifetime is added up by
+# the app. Values and clock as in the HYT-10.0HV output (forum #14).
+T0 = 1796682824
+
+
+def hyt(energy, days=0, power=0):
+    m = ESData_pb2.ESDataReqDTO(timestamp=T0 + days * 86400, offset=3600)
+    m.pv_panels.add(voltage=292, current=1, energy=energy, power=power)
+    m.pv_panels.add(voltage=214, current=-3)
+    m.battery_management.state_of_charge = 9
+    m.power_flow.grid_to_load = 1572
+    return m
+
+
+class Hyb(MR):
+    def __init__(self, store=None):
+        super().__init__({"is_hybrid": True, "dtu_sn": "1", "inverter_sns": json.dumps(["2"])}, store)
+        self.caps = set(drv._build_capabilities(2, False, True))
+        self.fired, self.logs = [], []
+        self.log = self.logs.append
+
+    async def _trigger(self, card, tokens):
+        self.fired.append(card)
+
+    def read(self, m):
+        self._dtu = FakeDTU({2: m})
+        asyncio.run(self._poll_hybrid())
+        return round(self.vals["meter_power"], 3), round(self.vals["meter_power.today"], 3)
+
+
+hy = Hyb()
+assert hy.read(hyt(9)) == (0.9, 0.9)
+assert "data_updated" in hy.fired and "grid_to_load=1572" in hy.logs[-1], hy.logs
+assert hy.read(hyt(0)) == (0.9, 0.9)                     # bad reading, same day: ignored...
+assert hy.read(hyt(12)) == (1.2, 1.2)                    # ...and its return is not production
+assert hy.read(ESData_pb2.ESDataReqDTO(timestamp=T0, offset=3600)) == (1.2, 1.2)  # no PV block
+assert hy.read(hyt(0, days=1)) == (1.2, 0.0)             # new day
+assert hy.read(hyt(5, days=1, power=300)) == (1.7, 0.5)
+assert hy.read(hyt(0, days=1)) == (1.7, 0.5)
+# App restart, offline over midnight: continues from the store, counts the new day.
+hy = Hyb(json.loads(json.dumps(hy.store)))
+assert hy.read(hyt(3, days=2, power=300)) == (2.0, 0.3)
+# After Homey's midnight the tile stays 0 until production; Lifetime keeps counting.
+hy._daily_stale = True
+assert hy.read(hyt(4, days=2)) == (2.1, 0.0)
+assert hy.read(hyt(5, days=2, power=300)) == (2.2, 0.5) and not hy._daily_stale
+# A hybrid paired before 1.1.37 continues from the Lifetime it already shows.
+hy = Hyb()
+hy._last_lifetime_wh = 50_000
+assert hy.read(hyt(9)) == (50.0, 0.9) and hy.read(hyt(10)) == (50.1, 1.0)
+print("hybrid daily and lifetime checks OK")

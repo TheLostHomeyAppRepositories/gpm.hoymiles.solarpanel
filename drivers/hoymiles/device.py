@@ -79,6 +79,7 @@ class HoymilesDevice(Device):
     _last_lifetime_wh: float | None = None  # last meter_power (Wh) actually written
     _pending_lower_wh: float | None = None  # unconfirmed lower reading, awaiting a second poll to agree
     _ignored_drop_wh: float | None = None   # last lower reading ignored while not producing (log once)
+    _hybrid_energy: dict | None = None      # {"lifetime": Wh, "inverters": {sn: [counter Wh, restart day]}}
     _dtu_rebuilds: int = 0
     _dtu_time_offset: int = 0         # DTU clock minus Homey clock (s), for encrypted requests
     _sun_cache: tuple | None = None   # (cache_date, sunrise_utc, sunset_utc)
@@ -308,12 +309,14 @@ class HoymilesDevice(Device):
         across multiple inverter_sns, so there's no single code to decode.
         """
         if bool(self.get_setting("is_hybrid")):
-            # Paired before 1.1.26: this tile never had a value on hybrids.
-            if self.has_capability("meter_power.today"):
+            # Hybrids paired with 1.1.26-1.1.36 have no Daily Energy tile.
+            if not self.has_capability("meter_power.today"):
                 try:
-                    await self.remove_capability("meter_power.today")
+                    await self.add_capability("meter_power.today")
+                    await self.set_capability_options(
+                        "meter_power.today", {"title": capability_title("Daily Energy")})
                 except Exception as e:
-                    _LOGGER.warning(f"Could not remove meter_power.today: {e}")
+                    _LOGGER.warning(f"Could not add meter_power.today: {e}")
             return
         if not self.has_capability("fault_description"):
             try:
@@ -557,7 +560,8 @@ class HoymilesDevice(Device):
     # ── One-time startup info ─────────────────────────────────────────────────
 
     async def _refresh_info(self) -> None:
-        if not self._dtu:
+        # Hybrids ignore these DTU requests: each would only wait for its timeout.
+        if not self._dtu or bool(self.get_setting("is_hybrid")):
             return
         try:
             app_info = await self._dtu.async_app_information_data()
@@ -1308,9 +1312,10 @@ class HoymilesDevice(Device):
             return
 
         total_power = 0.0
-        total_wh    = 0.0
         socs: list[int] = []
         responses   = 0
+        counters: dict[str, tuple[int, int]] = {}  # inverter -> (PV Wh counter, its local day)
+        raw: list[str] = []
 
         for inv_sn in inverter_sns:
             try:
@@ -1331,10 +1336,14 @@ class HoymilesDevice(Device):
             responses += 1
 
             # Units as in the HA hoymiles_wifi integration: power in W,
-            # energy (lifetime, increasing) in 0.1 kWh steps.
-            for pv in storage.pv_panels:
-                total_power += pv.power or 0
-                total_wh    += (pv.energy or 0) * 100
+            # energy in 0.1 kWh steps.
+            total_power += sum(pv.power for pv in storage.pv_panels)
+            if storage.pv_panels:
+                counters[str(inv_sn)] = (
+                    sum(pv.energy for pv in storage.pv_panels) * 100,
+                    (storage.timestamp + storage.offset) // 86400,
+                )
+            raw.append(self._hybrid_raw(storage))
 
             if storage.HasField("battery_management"):
                 socs.append(storage.battery_management.state_of_charge)
@@ -1348,17 +1357,79 @@ class HoymilesDevice(Device):
         self._consecutive_errors = 0
         await self.set_available()
         await self._set_power(total_power)
-        # Same drop guard as standard polling: a missing inverter would understate the total.
-        if responses == len(inverter_sns) and (
-            self._last_lifetime_wh is None or total_wh >= self._last_lifetime_wh
-        ):
-            self._last_lifetime_wh = total_wh
-            await self._set("meter_power", total_wh / 1000)
+        if self._daily_stale and total_power > _PRODUCTION_STOP_W:
+            await self._set_daily_stale(False)
+        energy = await self._count_hybrid_energy(counters, len(inverter_sns))
+        if energy:
+            lifetime_wh, daily_wh = energy
+            today_kwh = 0.0 if self._daily_stale else daily_wh / 1000
+            await self._set("meter_power", lifetime_wh / 1000)
+            await self._set("meter_power.today", today_kwh)
+            await self._fire_flow_triggers(total_power, today_kwh)
+        if self._heartbeat_due():
+            self.log(f"hybrid poll ok | solar={total_power:.0f}W "
+                     f"lifetime/daily Wh={energy} | " + " || ".join(raw))
         if socs:
             await self._set("measure_battery", round(sum(socs) / len(socs)))
         # ESData has no warning_number; fault-code fields are undocumented,
         # so don't guess an alarm from them.
         await self._set("alarm_generic", False)
+
+    async def _count_hybrid_energy(
+        self, counters: dict[str, tuple[int, int]], inverter_count: int,
+    ) -> tuple[int, int] | None:
+        """(lifetime Wh, daily Wh) from the inverters' PV counters.
+
+        The storage data has no lifetime total: its PV counter restarts every day
+        (HYT-10.0HV), so Lifetime is added up here from the increases and kept in
+        the device store. A lower counter is a new day only on a later day than
+        the previous restart, by the inverter's own clock; on the same day it is a
+        bad reading, and following it down would count its return as production."""
+        state = self._hybrid_energy
+        if state is None:
+            state = (self.get_store() or {}).get("hybridEnergy")
+        if state is None:
+            if len(counters) < inverter_count:
+                return None  # start from a complete reading
+            # Continue from the value shown so far, or start with today's energy.
+            total = sum(wh for wh, _ in counters.values())
+            state = {"lifetime": max(total, round(self._last_lifetime_wh or 0)),
+                     "inverters": {sn: [wh, day] for sn, (wh, day) in counters.items()}}
+            changed = True
+        else:
+            changed = False
+            for sn, (wh, day) in counters.items():
+                last, restart_day = state["inverters"].setdefault(sn, [0, day])
+                if wh < last and day <= restart_day:
+                    continue
+                if wh != last:
+                    changed = True
+                    state["lifetime"] += wh - last if wh > last else wh
+                    state["inverters"][sn] = [wh, day if wh < last else restart_day]
+        self._hybrid_energy = state
+        if changed:
+            try:
+                await self.set_store_value("hybridEnergy", state)
+            except Exception as e:
+                _LOGGER.warning(f"Store hybrid energy failed: {e}")
+        return state["lifetime"], sum(wh for wh, _ in state["inverters"].values())
+
+    @staticmethod
+    def _hybrid_raw(storage) -> str:
+        """Raw values for diagnostic reports, to check units and signs. No serials."""
+        def fields(msg) -> str:
+            return ",".join(f"{f.name}={v}" for f, v in msg.ListFields()) or "-"
+
+        bms = storage.battery_management
+        return (
+            f"ts={storage.timestamp}+{storage.offset} "
+            f"pv_energy={[pv.energy for pv in storage.pv_panels]} "
+            f"production[{fields(storage.production)}] consumption[{fields(storage.consumption)}] "
+            f"flow[{fields(storage.power_flow)}] "
+            f"battery[power={bms.power},current={bms.current},charged={bms.energy_charged},"
+            f"discharged={bms.energy_discharged}] "
+            f"grid_W={[p.active_power for p in storage.grid.phases]}"
+        )
 
     # ── Night-time / solar window ─────────────────────────────────────────────
 

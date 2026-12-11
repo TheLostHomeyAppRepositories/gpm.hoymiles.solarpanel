@@ -161,8 +161,8 @@ async def _discover_dtus(timeout: float = 1.5) -> list[str]:
 
 def _build_capabilities(panel_count: int, three_phase: bool, is_hybrid: bool) -> list:
     if is_hybrid:
-        # No daily energy field in the energy-storage data, so no meter_power.today.
         return [
+            "meter_power.today",
             "measure_power",
             "meter_power",
             "measure_battery",
@@ -304,7 +304,9 @@ class HoymilesDriver(Driver):
 
             # Try real_data up to 2 times — some DTUs respond slowly
             real_data = None
-            for attempt in range(2):
+            # (once when app_info got no answer: a hybrid ignores both, and each
+            # attempt is a full timeout the pairing screen has to wait for).
+            for attempt in range(2 if app_info else 1):
                 try:
                     real_data = await asyncio.wait_for(dtu.async_get_real_data_new(), timeout=8)
                     if real_data:
@@ -329,6 +331,9 @@ class HoymilesDriver(Driver):
                         dtu_sn    = str(gw.serial_number or "") or dtu_sn
                         is_hybrid = True
                         source    = "gateway"
+                        if not is_encrypted and any(_is_encrypted(i.dfs) for i in gw.mgwinfo):
+                            # enc_rand only comes with app_info, so there is no key to use.
+                            self.log(f"DTU {ip} — hybrid reports encryption, not supported")
                         try:
                             registry = await asyncio.wait_for(
                                 dtu.async_get_energy_storage_registry(
@@ -340,6 +345,7 @@ class HoymilesDriver(Driver):
                                     str(inv.serial_number)
                                     for inv in (registry.inverters or [])
                                 ]
+                                panel_count = sum(inv.pv_num for inv in registry.inverters) or panel_count
                         except Exception:
                             pass
                         if not inverter_sns:
